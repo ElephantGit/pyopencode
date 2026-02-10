@@ -59,6 +59,9 @@ export OPENAI_API_KEY="your-openai-key"
 
 # Anthropic
 export ANTHROPIC_API_KEY="your-anthropic-key"
+
+# OpenRouter
+export OPENROUTER_API_KEY="your-openrouter-key"
 ```
 
 ### Configuration File
@@ -82,30 +85,6 @@ agents:
   explore:
     model: openai/gpt-4o-mini
 ```
-
-## Architecture
-
-```
-ai_coder/
-├── cli/
-│   ├── main.py       # CLI entry point
-│   └── tui/app.py    # TUI interface (Textual)
-├── core/
-│   ├── agent.py      # Agent system
-│   ├── session.py    # Session management
-│   └── processor.py  # Session processor
-├── llm/
-│   ├── provider.py   # LLM abstraction
-│   ├── router.py     # LLM router
-│   ├── openai.py     # OpenAI implementation
-│   └── anthropic.py  # Anthropic implementation
-├── permission/
-│   └── rules.py      # Permission system
-└── tools/
-    ├── base.py       # Tool base class
-    └── default_tools.py  # Built-in tools
-```
-
 ## Development
 
 ```bash
