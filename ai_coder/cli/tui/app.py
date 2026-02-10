@@ -1,443 +1,745 @@
 import time
 import uuid
-from typing import Optional
-from textual.app import App, ComposeResult, events
-from textual.containers import Horizontal, Vertical
-from textual.widgets import Header, Footer, Input, Static, ListView, ListItem
-from textual import on
-from rich.markdown import Markdown
+import asyncio
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+from pathlib import Path
+
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal, Vertical, ScrollableContainer
+from textual.widget import Widget
+from textual.widgets import Input, Static, ListView, ListItem
+from textual.screen import ModalScreen
 
 from ai_coder.core.session import SessionStore, Message, MessageRole, MessagePart
 from ai_coder.core.processor import SessionProcessor
 from ai_coder.core.agent import AgentManager
 from ai_coder.llm.provider import StreamEventType
 from ai_coder.tools.default_tools import register_default_tools
+from ai_coder.cli.tui.theme import get_theme
+from ai_coder.cli.tui.components.header import SessionHeader
+from ai_coder.cli.tui.components.footer import SessionFooter
+from ai_coder.cli.tui.components.messages import (
+    UserMessageWidget,
+    AssistantMessageWidget,
+)
+from ai_coder.cli.tui.components.prompt import PromptInput
+from ai_coder.cli.tui.components.sidebar import SessionSidebar
+from ai_coder.cli.tui.components.dialogs import CommandPalette, HelpScreen, SearchScreen
 
 
 def get_app_css() -> str:
-    return """
-    Screen { align: center middle; }
-    
-    #sidebar { width: 25%; border: solid $primary; }
-    #chat { width: 75%; }
-    #messages-container { height: 90%; overflow-y: auto; border: solid $primary; }
-    #input-container { height: 10%; }
-    #message-input { width: 100%; }
-    
-    .sidebar-title { text-align: center; text-style: bold; padding: 1; }
-    
-    /* 消息样式 */
-    .message-wrapper { width: 100%; height: auto; margin: 0 0 1 0; padding: 0; }
-    .message-header-row { width: 100%; height: auto; margin-bottom: 0; }
-    .message-avatar { width: 3; height: 3; text-align: center; content-align: center middle; border: solid $primary; background: $surface; margin-right: 1; }
-    .message-sender { text-style: bold; content-align: center middle; }
-    .message-content-area { width: 100%; height: auto; margin-top: 0; }
-    
-    .message-wrapper.user .message-content-area { background: $primary-darken-2; border: solid $primary; }
-    .message-wrapper.assistant .message-content-area { background: $surface-darken-1; border: solid $success; }
-    
-    /* Thinking样式 */
-    .thought-area { width: 100%; height: auto; background: $surface-darken-2; border: solid $warning; margin-bottom: 1; padding: 0 1; }
-    .thought-label { text-style: bold italic; color: $text-muted; margin-bottom: 0; }
-    
-    /* 通用样式 */
-    .message-content { color: $text; padding: 1; }
-    .tool-result-area { width: 100%; height: auto; background: $background; border: solid $primary-darken-2; margin-top: 1; padding: 1; }
-    .tool-result-label { text-style: bold; color: $success; }
-    """
+    t = get_theme()
+    return f"""
+    Screen {{
+      background: {t.background};
+    }}
 
+    #main-container {{
+      width: 100%;
+      height: 100%;
+    }}
 
-# ========== 组件定义 ==========
+    #chat {{
+      width: 1fr;
+      height: 100%;
+    }}
 
-class Sidebar(Static):
-    """会话侧边栏组件"""
-    
-    def compose(self) -> ComposeResult:
-        with Vertical():
-            yield Static("Sessions", classes="sidebar-title")
-            yield ListView(id="session-list")
+    #sidebar {{
+      width: auto;
+      height: 100%;
+    }}
 
+    #chat-area {{
+      width: 100%;
+      height: 100%;
+      padding: 1 2;
+    }}
 
-class ChatMessage(Static):
-    """单个消息组件 - 负责渲染"""
-    
-    def __init__(self, message: Message, **kwargs):
-        self.message = message
-        super().__init__(**kwargs)
-    
-    def _get_avatar(self) -> str:
-        if self.message.role == MessageRole.USER:
-            return "👤"
-        elif self.message.agent:
-            return self.message.agent[0].upper()
-        return "🤖"
-    
-    def _get_sender(self) -> str:
-        if self.message.role == MessageRole.USER:
-            return "You"
-        elif self.message.agent:
-            return f"🤖 {self.message.agent}"
-        return "🤖 AI"
-    
-    def _has_code_blocks(self, content: str) -> bool:
-        """检测内容是否包含代码块"""
-        return '```' in content
-    
-    def _create_renderable(self, content: str):
-        """创建可渲染的内容对象"""
-        return Markdown(content, code_theme="monokai") if self._has_code_blocks(content) else content
-    
-    def _render_part(self, part) -> ComposeResult:
-        if part.type == "thought":
-            with Vertical(classes="thought-area"):
-                yield Static("💭 Thinking...", classes="thought-label")
-                yield Static(part.content, classes="message-content")
-        elif part.type == "tool_result":
-            tool_name = part.metadata.get("tool", "Tool") if part.metadata else "Tool"
-            with Vertical(classes="tool-result-area"):
-                yield Static(f"🔧 {tool_name}", classes="tool-result-label")
-                yield Static(part.content, classes="message-content")
-        else:
-            renderable = Markdown(part.content, code_theme="monokai") if '```' in part.content else part.content
-            yield Static(renderable, classes="message-content")
-    
-    def compose(self) -> ComposeResult:
-        avatar, sender = self._get_avatar(), self._get_sender()
-        
-        with Vertical(classes=f"message-wrapper {self.message.role.value}"):
-            with Horizontal(classes="message-header-row"):
-                yield Static(avatar, classes="message-avatar")
-                yield Static(sender, classes="message-sender")
-            
-            with Vertical(classes="message-content-area"):
-                for part in self.message.parts:
-                    yield from self._render_part(part)
-    
-    def update_message_content(self, new_message: Message) -> None:
-        """增量更新消息内容 - 避免闪屏的核心方法
-        
-        不重新创建组件，只更新内容区域
-        """
-        # 更新内部消息引用
-        self.message = new_message
-        
-        # 查找内容区域并更新
-        content_area = self.query_one("Vertical.message-content-area", Vertical)
-        
-        # 清空旧内容（但不删除容器）
-        for child in list(content_area.children):
-            child.remove()
-        
-        # 直接挂载新内容（使用 mount 而不是 compose 上下文）
-        for part in new_message.parts:
-            self._mount_part(content_area, part)
-        
-        # 刷新显示
-        self.refresh()
-    
-    def _mount_part(self, container: Vertical, part) -> None:
-        """将单个part挂载到容器（用于增量更新）"""
-        if part.type == "thought":
-            # Thinking 区域
-            container.mount(Static("💭 Thinking...", classes="thought-label"))
-            container.mount(Static(part.content, classes="message-content"))
-        elif part.type == "tool_result":
-            # 工具结果区域
-            tool_name = part.metadata.get("tool", "Tool") if part.metadata else "Tool"
-            container.mount(Static(f"🔧 {tool_name}", classes="tool-result-label"))
-            container.mount(Static(part.content, classes="message-content"))
-        else:
-            # 文本内容
-            renderable = Markdown(part.content, code_theme="monokai") if '```' in part.content else part.content
-            container.mount(Static(renderable, classes="message-content"))
+    #chat-header {{
+      layout: horizontal;
+      height: 3;
+      padding: 1 2 1 2;
+      background: {t.background_panel};
+      border-left: solid {t.border};
+    }}
 
+    #header-title {{
+      width: 1fr;
+      text-style: bold;
+      color: {t.text};
+    }}
 
-# ========== 处理器 ==========
+    #header-context {{
+      width: auto;
+      color: {t.text_muted};
+    }}
+
+    #messages-scroll {{
+      height: 1fr;
+      background: {t.background};
+      border: none;
+    }}
+
+    #messages-area {{
+      height: auto;
+      width: 100%;
+    }}
+
+    UserMessageWidget {{
+      height: auto;
+    }}
+
+    AssistantMessageWidget {{
+      height: auto;
+    }}
+
+    ToolInlineWidget {{
+      height: auto;
+    }}
+
+    ThinkingWidget {{
+      height: auto;
+    }}
+
+    .user-message {{
+      margin-top: 1;
+      padding: 1 0 1 2;
+      background: {t.background_panel};
+      border-left: solid {t.primary};
+      height: auto;
+    }}
+
+    .user-message-text {{
+      color: {t.text};
+      height: auto;
+    }}
+
+    .assistant-message {{
+      margin-top: 1;
+      padding-left: 3;
+      height: auto;
+    }}
+
+    .assistant-text {{
+      color: {t.text};
+      height: auto;
+    }}
+
+    .assistant-text.code {{
+      height: auto;
+    }}
+
+    .assistant-footer {{
+      color: {t.text_muted};
+      margin-top: 1;
+      height: auto;
+    }}
+
+    .tool-inline {{
+      height: auto;
+      padding-left: 3;
+    }}
+
+    .tool-success {{
+      color: {t.text_muted};
+    }}
+
+    .tool-error {{
+      color: {t.error};
+    }}
+
+    .thinking-block {{
+      margin-top: 1;
+      padding-left: 2;
+      border-left: solid {t.border_subtle};
+      height: auto;
+    }}
+
+    .thinking-text {{
+      color: {t.text_muted};
+      text-style: italic;
+      height: auto;
+    }}
+
+    #chat-prompt {{
+      height: auto;
+      max-height: 12;
+    }}
+
+    #prompt-container {{
+      height: auto;
+      max-height: 12;
+      border-left: solid {t.primary};
+    }}
+
+    #prompt-input-area {{
+      background: {t.background_element};
+      padding: 1 2;
+      height: auto;
+    }}
+
+    #message-input {{
+      background: {t.background_element};
+      border: none;
+      color: {t.text};
+      min-height: 1;
+      max-height: 6;
+    }}
+
+    #message-input:focus {{
+      border: none;
+    }}
+
+    #prompt-info {{
+      height: 1;
+      margin-top: 1;
+    }}
+
+    #prompt-agent {{
+      width: auto;
+      color: {t.primary};
+      margin-right: 1;
+    }}
+
+    #prompt-model {{
+      width: 1fr;
+      color: {t.text_muted};
+    }}
+
+    #prompt-status {{
+      height: 1;
+      padding: 0 2;
+    }}
+
+    #prompt-loading {{
+      width: auto;
+      color: {t.text_muted};
+    }}
+
+    #prompt-hints {{
+      width: 1fr;
+      content-align: right middle;
+      color: {t.text_muted};
+    }}
+
+    #hint-commands {{
+      width: auto;
+      color: {t.text_muted};
+    }}
+
+    #chat-footer {{
+      layout: horizontal;
+      height: 1;
+      padding: 0 2;
+    }}
+
+    #footer-directory {{
+      width: 1fr;
+      color: {t.text_muted};
+    }}
+
+    #footer-status-hint {{
+      width: auto;
+      color: {t.text_muted};
+    }}
+
+    #sidebar-panel {{
+      width: 42;
+      height: 100%;
+      background: {t.background_panel};
+      padding: 1 2;
+      display: none;
+    }}
+
+    #sidebar-panel.visible {{
+      display: block;
+    }}
+
+    #sidebar-title {{
+      text-style: bold;
+      color: {t.text};
+      height: auto;
+      margin-bottom: 1;
+    }}
+
+    #sidebar-context {{
+      height: auto;
+      margin-bottom: 1;
+    }}
+
+    .sidebar-section-title {{
+      text-style: bold;
+      color: {t.text};
+      height: auto;
+    }}
+
+    #sidebar-tokens {{
+      color: {t.text_muted};
+      height: auto;
+    }}
+
+    #sidebar-cost {{
+      color: {t.text_muted};
+      height: auto;
+    }}
+
+    #sidebar-sessions-area {{
+      height: 1fr;
+    }}
+
+    #sidebar-bottom {{
+      height: auto;
+      margin-top: 1;
+    }}
+
+    #sidebar-dir {{
+      color: {t.text_muted};
+      height: auto;
+    }}
+
+    #sidebar-brand {{
+      color: {t.text_muted};
+      height: auto;
+    }}
+
+    ScrollableContainer {{
+      scrollbar-background: {t.background_element};
+      scrollbar-color: {t.border};
+      scrollbar-color-hover: {t.primary};
+      scrollbar-color-active: {t.primary};
+    }}
+
+    ModalScreen {{
+      align: center middle;
+      background: rgba(10, 10, 10, 0.9);
+    }}
+
+    .dialog-container {{
+      width: 60;
+      height: auto;
+      max-height: 80%;
+      background: {t.background_panel};
+      border: solid {t.primary};
+      padding: 2;
+    }}
+
+    .dialog-title {{
+      text-align: center;
+      text-style: bold;
+      color: {t.primary};
+      margin-bottom: 1;
+    }}
+
+    .dialog-content {{
+      margin: 1 0;
+    }}
+
+    .dialog-footer {{
+      text-align: center;
+      color: {t.text_muted};
+      margin-top: 1;
+    }}
+
+    .help-section {{
+      margin: 1 0;
+      padding: 1;
+      border-left: solid {t.border_subtle};
+    }}
+
+    .section-title {{
+      text-style: bold;
+      color: {t.primary};
+      margin-bottom: 1;
+    }}
+
+    #command-palette {{
+      width: 70;
+      max-width: 90;
+      background: {t.background_panel};
+      border: solid {t.accent};
+    }}
+
+    #command-input {{
+      background: {t.background_element};
+      border: none;
+      border-bottom: solid {t.border};
+      color: {t.text};
+    }}
+
+    #command-results {{
+      height: 20;
+      background: transparent;
+      border: none;
+    }}
+
+    CommandItem {{
+      padding: 0 1;
+      height: 1;
+    }}
+
+    CommandItem:hover {{
+      background: {t.background_element};
+    }}
+
+    .cmd-name {{
+      width: 30%;
+      text-style: bold;
+      color: {t.text};
+    }}
+
+    .cmd-desc {{
+      width: 50%;
+      color: {t.text_muted};
+    }}
+
+    .cmd-key {{
+      width: 20%;
+      content-align: right middle;
+      color: {t.primary};
+    }}
+
+    #search-panel {{
+      width: 60;
+      background: {t.background_panel};
+      border: solid {t.warning};
+    }}
+
+    #search-input {{
+      background: {t.background_element};
+      border: none;
+      border-bottom: solid {t.border};
+      color: {t.text};
+    }}
+
+    #search-results {{
+      height: 15;
+      background: transparent;
+    }}
+  """
+
 
 class StreamHandler:
-    """流式响应处理器 - 带防抖机制"""
-    
-    def __init__(self, chat_view):
+    def __init__(self, chat_view: "ChatView"):
         self.chat_view = chat_view
-        self.refresh_interval = 0.05  # 200ms 防抖，减少闪屏
+        self.refresh_interval = 0.05
         self.last_refresh = 0.0
-        self.last_content = ""  # 记录上次内容，避免重复刷新
-        self._is_processing = False  # 防止重复处理的状态标记
-        self._current_message_id = None  # 当前正在处理的消息ID
-    
+        self._is_processing = False
+        self._current_message_id: Optional[str] = None
+        self._content_buffer = ""
+
     def _should_refresh(self) -> bool:
         now = time.time()
         if now - self.last_refresh > self.refresh_interval:
             self.last_refresh = now
             return True
         return False
-    
-    def _find_existing_ai_message(self) -> Optional[Message]:
-        """查找是否已有正在处理的 AI 消息"""
-        container = self.chat_view.query_one("#messages-container", Vertical)
-        for widget in container.query(ChatMessage):
-            msg = widget.message
-            if msg.role == MessageRole.ASSISTANT and not msg.parts[1].content.strip():
-                # AI 消息但内容为空，表示正在处理中
-                return msg
-        return None
-    
+
     async def handle_response(self, content: str) -> None:
-        # 防止重复处理
         if self._is_processing:
             self.chat_view.notify("请等待上一条消息处理完成", severity="warning")
             return
-        
+
         self._is_processing = True
-        
+        self.chat_view.set_loading(True)
+
+        ai_message = None
         try:
-            ai_message = None  # 初始化ai_message
-            print(f"[DEBUG] StreamHandler.handle_response started")
             session = SessionStore.get_session(self.chat_view.session_id)
             if not session:
-                print(f"[DEBUG] Session not found")
-                self._is_processing = False  # 确保重置状态
+                self._is_processing = False
+                self.chat_view.set_loading(False)
                 return
 
-            # 重置防抖状态
             self.last_refresh = 0.0
-            self.last_content = ""
-
+            self._content_buffer = ""
             agent_name = session.agent
-            print(f"[DEBUG] Using agent: {agent_name}")
-            
-            # 检查是否已有正在处理的 AI 消息，避免重复创建
-            existing_message = self._find_existing_ai_message()
-            if existing_message:
-                ai_message = existing_message
-                print(f"[DEBUG] Reusing existing AI message: {ai_message.id}")
-            else:
-                # 创建AI消息占位符
-                ai_message = Message(
-                    id=f"msg_{uuid.uuid4().hex[:8]}",
-                    session_id=self.chat_view.session_id,
-                    role=MessageRole.ASSISTANT,
-                    agent=agent_name,
-                    parts=[
-                        MessagePart(type="thought", content="", metadata={"agent": agent_name}),
-                        MessagePart(type="text", content="")
-                    ],
-                )
-                SessionStore.add_message(self.chat_view.session_id, ai_message)
-                self.chat_view.add_message(ai_message)
-                self._current_message_id = ai_message.id
-                print(f"[DEBUG] Created AI message with id: {ai_message.id}")
-            
+
+            ai_message = Message(
+                id=f"msg_{uuid.uuid4().hex[:8]}",
+                session_id=self.chat_view.session_id,
+                role=MessageRole.ASSISTANT,
+                agent=agent_name,
+                parts=[MessagePart(type="text", content="")],
+            )
+            SessionStore.add_message(self.chat_view.session_id, ai_message)
+            self.chat_view.add_message(ai_message)
+            self._current_message_id = ai_message.id
+
             processor = SessionProcessor(self.chat_view.session_id)
             full_response = ""
-            reasoning_content = ""
-            
+
             async for event in processor.process_user_message(content):
-                print(f"[DEBUG] Event: {event.type}")
-                
                 if event.type == StreamEventType.TEXT_DELTA:
                     text = event.data.get("text", "")
                     full_response += text
-                    ai_message.parts[1].content = full_response
-                    if self._should_refresh():
+                    ai_message.parts[0].content = full_response
+
+                    self._content_buffer += text
+                    if len(self._content_buffer) > 100 or self._should_refresh():
                         self.chat_view.refresh_message(ai_message.id)
-                
+                        self._content_buffer = ""
+
                 elif event.type == StreamEventType.REASONING_START:
                     self.chat_view.refresh_message(ai_message.id)
-                
+
                 elif event.type == StreamEventType.REASONING_DELTA:
                     reasoning_text = event.data.get("text", "")
-                    reasoning_content += reasoning_text
-                    ai_message.parts[0].content = reasoning_content
+                    if len(ai_message.parts) == 1:
+                        ai_message.parts.insert(
+                            0, MessagePart(type="thought", content="")
+                        )
+                    ai_message.parts[0].content += reasoning_text
                     self.chat_view.refresh_message(ai_message.id)
-                
+
                 elif event.type == StreamEventType.TOOL_CALL_START:
                     tool_name = event.data.get("tool", "")
-                    print(f"[DEBUG] Tool call: {tool_name}")
-                    self.chat_view.notify(f"Using tool: {tool_name}")
-                
+                    self.chat_view.notify(f"⚙ {tool_name}")
+
                 elif event.type == StreamEventType.TOOL_RESULT:
-                    # 显示工具执行结果
                     tool_name = event.data.get("tool", "")
                     result = event.data.get("result", "")
                     status = event.data.get("status", "success")
-                    print(f"[DEBUG] Tool result: {tool_name}, status: {status}")
 
-                    # 将工具结果自动格式化为响应文本并追加到现有内容
-                    if status == "success":
-                        tool_response = f"\n\n执行工具 `{tool_name}` 的结果:\n\n{result}"
-                    else:
-                        tool_response = f"\n\n工具 `{tool_name}` 执行失败:\n\n{result}"
-
-                    full_response += tool_response
-                    ai_message.parts[1].content = full_response
+                    ai_message.parts.append(
+                        MessagePart(
+                            type="tool_result",
+                            content=result,
+                            metadata={"tool": tool_name, "status": status},
+                        )
+                    )
                     self.chat_view.refresh_message(ai_message.id)
-                    self.chat_view.notify(f"Tool {tool_name} completed: {status}")
-                
+
                 elif event.type == StreamEventType.ERROR:
                     error = event.data.get("error", "Unknown error")
-                    print(f"[DEBUG] Error event: {error}")
-                    ai_message.parts[1].content = f"Error: {error}"
+                    ai_message.parts[0].content = f"Error: {error}"
                     self.chat_view.refresh_message(ai_message.id)
-                    
+                    self.chat_view.notify(f"Error: {error}", severity="error")
+
+            if ai_message:
+                self.chat_view.refresh_message(ai_message.id)
+
         except Exception as e:
-            print(f"[DEBUG] StreamHandler exception: {e}")
-            import traceback
-            traceback.print_exc()
-            message_id = getattr(self, '_current_message_id', None)
-            if message_id:
-                # 通过消息ID刷新，而不是通过ai_message对象
-                self.chat_view.refresh_message(message_id)
+            self.chat_view.notify(f"Error: {str(e)}", severity="error")
         finally:
-            # 重置处理状态
             if ai_message:
                 self.chat_view.refresh_message(ai_message.id)
             self._is_processing = False
             self._current_message_id = None
+            self.chat_view.set_loading(False)
 
 
-class InputHandler:
-    """输入处理器"""
-    
-    def __init__(self, chat_view):
-        self.chat_view = chat_view
-    
-    def handle_input(self, event) -> Optional[str]:
-        if not event.value.strip():
-            return None
-        
-        content = event.value
-        
+class ChatView(Widget):
+    def __init__(self, session_id: str = "", **kwargs):
+        self.session_id = session_id
+        self._message_cache: Dict[str, Widget] = {}
+        self._is_loading = False
+        super().__init__(**kwargs)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="chat-area"):
+            yield SessionHeader(id="chat-header")
+
+            with ScrollableContainer(id="messages-scroll"):
+                yield Vertical(id="messages-area")
+
+            yield PromptInput(id="chat-prompt")
+            yield SessionFooter(id="chat-footer")
+
+    def on_mount(self):
+        self.stream_handler = StreamHandler(self)
+        self.load_messages()
+        self.update_header()
+
+    def update_header(self):
+        session = SessionStore.get_session(self.session_id)
+        if not session:
+            return
+        header = self.query_one("#chat-header", SessionHeader)
+        header.update_session(self.session_id)
+
+        prompt = self.query_one("#chat-prompt", PromptInput)
+        prompt.set_agent(session.agent)
+
+    def set_loading(self, loading: bool):
+        self._is_loading = loading
+        prompt = self.query_one("#chat-prompt", PromptInput)
+        prompt.set_loading(loading)
+
+    def load_messages(self):
+        if not self.session_id:
+            return
+
+        container = self.query_one("#messages-area", Vertical)
+        container.remove_children()
+        self._message_cache.clear()
+
+        messages = SessionStore.get_messages(self.session_id)
+        for message in messages:
+            self.add_message(message, animate=False)
+
+        scroll = self.query_one("#messages-scroll", ScrollableContainer)
+        scroll.scroll_end()
+
+    def add_message(self, message: Message, animate: bool = True):
+        container = self.query_one("#messages-area", Vertical)
+
+        if message.role == MessageRole.USER:
+            widget = UserMessageWidget(message)
+        elif message.role == MessageRole.ASSISTANT:
+            widget = AssistantMessageWidget(message)
+        else:
+            widget = Static(
+                message.parts[0].content if message.parts else "",
+                classes="assistant-text",
+            )
+
+        if animate:
+            widget.styles.opacity = 0
+            container.mount(widget)
+            widget.styles.animate("opacity", 1, duration=0.15)
+        else:
+            container.mount(widget)
+
+        self._message_cache[message.id] = widget
+
+        scroll = self.query_one("#messages-scroll", ScrollableContainer)
+        scroll.scroll_end(animate=True)
+
+    def refresh_message(self, message_id: str):
+        if message_id not in self._message_cache:
+            return
+
+        old_widget = self._message_cache[message_id]
+        if not hasattr(old_widget, "message"):
+            return
+
+        container = self.query_one("#messages-area", Vertical)
+        new_widget = AssistantMessageWidget(old_widget.message)
+        old_widget.remove()
+        container.mount(new_widget)
+        self._message_cache[message_id] = new_widget
+
+        scroll = self.query_one("#messages-scroll", ScrollableContainer)
+        scroll.scroll_end(animate=False)
+
+    def on_input_submitted(self, event: Input.Submitted):
+        if event.input.id == "message-input":
+            self.send_message()
+
+    def send_message(self):
+        if self._is_loading:
+            return
+
+        input_widget = self.query_one("#message-input", Input)
+        content = input_widget.value.strip()
+
+        if not content:
+            return
+
         if content.startswith("@"):
             parts = content.split(maxsplit=1)
             agent_name = parts[0][1:]
             agent = AgentManager.get(agent_name)
-            
+
             if agent:
-                session = SessionStore.get_session(self.chat_view.session_id)
+                session = SessionStore.get_session(self.session_id)
                 if session:
                     session.agent = agent_name
-                    self.chat_view.notify(f"Switched to agent: {agent_name}")
-                    self.chat_view.clear_input()
+                    SessionStore.save_session(session)
+                    self.update_header()
+                    self.notify(f"Switched to {agent_name}")
             else:
-                self.chat_view.notify(f"Agent not found: {agent_name}", severity="error")
-            return None
-        
-        return content
-    
-    def create_user_message(self, content: str) -> Message:
-        return Message(
+                self.notify(f"Agent not found: {agent_name}", severity="error")
+
+            input_widget.value = ""
+            return
+
+        user_message = Message(
             id=f"msg_{uuid.uuid4().hex[:8]}",
-            session_id=self.chat_view.session_id,
+            session_id=self.session_id,
             role=MessageRole.USER,
             parts=[MessagePart(type="text", content=content)],
         )
 
-
-# ========== 视图定义 ==========
-
-class ChatView(Static):
-    """聊天界面 - 负责消息管理和用户输入"""
-    
-    def __init__(self, session_id: str = "", **kwargs):
-        self.session_id = session_id
-        super().__init__(**kwargs)
-    
-    def compose(self) -> ComposeResult:
-        with Vertical():
-            yield Vertical(id="messages-container")
-            with Horizontal(id="input-container"):
-                yield Input(placeholder="Type message or @agent...", id="message-input")
-    
-    def on_mount(self) -> None:
-        self.load_messages()
-        self.stream_handler = StreamHandler(self)
-        self.input_handler = InputHandler(self)
-    
-    def load_messages(self) -> None:
-        if not self.session_id:
-            return
-        container = self.query_one("#messages-container", Vertical)
-        container.remove_children()
-        messages = SessionStore.get_messages(self.session_id)
-        for message in messages:
-            container.mount(ChatMessage(message))
-    
-    def add_message(self, message: Message) -> None:
-        container = self.query_one("#messages-container", Vertical)
-        container.mount(ChatMessage(message))
-        container.scroll_end()
-
-    def refresh_message(self, message_id: str) -> None:
-        """优化后的刷新 - 增量更新，避免闪屏"""
-        container = self.query_one("#messages-container", Vertical)
-
-        # 查找消息组件
-        target_widget = None
-        for widget in container.query(ChatMessage):
-            if widget.message.id == message_id:
-                target_widget = widget
-                break
-
-        if not target_widget:
-            return
-
-        # 关键优化：直接使用组件内部的消息引用，而不是从 SessionStore 获取
-        # 因为消息数据已经在内存中被 StreamHandler 更新了
-        message_data = target_widget.message
-        
-        # 调用增量更新
-        target_widget.update_message_content(message_data)
-    
-    def clear_input(self) -> None:
-        input_widget = self.query_one("#message-input", Input)
-        input_widget.value = ""
-    
-    def on_input_submitted(self, event) -> None:
-        content = self.input_handler.handle_input(event)
-        if content is None:
-            return
-        
-        self.clear_input()
-        user_message = self.input_handler.create_user_message(content)
         SessionStore.add_message(self.session_id, user_message)
         self.add_message(user_message)
-        
+        input_widget.value = ""
+
         self.run_worker(self.stream_handler.handle_response(content))
 
+    def export_session(self):
+        messages = SessionStore.get_messages(self.session_id)
+        if not messages:
+            self.notify("No messages to export", severity="warning")
+            return
 
-# ========== 主应用 ==========
+        lines: List[str] = []
+        lines.append("# Session Export\n")
+        lines.append(f"Exported at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        lines.append("-" * 50 + "\n\n")
+
+        for msg in messages:
+            sender = "You" if msg.role == MessageRole.USER else (msg.agent or "AI")
+            time_str = msg.created_at.strftime("%H:%M")
+            lines.append(f"## {sender} ({time_str})\n\n")
+
+            for part in msg.parts:
+                if part.type == "text":
+                    lines.append(f"{part.content}\n\n")
+                elif part.type == "thought":
+                    lines.append(f"_Thinking: {part.content}_\n\n")
+                elif part.type == "tool_result":
+                    tool_name = (
+                        part.metadata.get("tool", "Tool") if part.metadata else "Tool"
+                    )
+                    lines.append(
+                        f"**Tool ({tool_name}):**\n```\n{part.content}\n```\n\n"
+                    )
+
+        export_path = Path.home() / ".ai-coder" / "exports"
+        export_path.mkdir(parents=True, exist_ok=True)
+        filename = (
+            f"session_{self.session_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+        )
+        filepath = export_path / filename
+        filepath.write_text("".join(lines), encoding="utf-8")
+        self.notify(f"Exported to: {filepath}", severity="information")
+
 
 class AICoderApp(App):
-    """AI编程助手 TUI 主应用"""
-    
     CSS = get_app_css()
-    
+
     BINDINGS = [
-        ("ctrl+q", "quit", "Quit"),
+        ("ctrl+q", "quit_app", "Quit"),
         ("ctrl+n", "new_session", "New Session"),
         ("ctrl+d", "delete_session", "Delete Session"),
+        ("ctrl+e", "export_session", "Export"),
+        ("ctrl+b", "toggle_sidebar", "Toggle Sidebar"),
+        ("ctrl+l", "focus_chat", "Focus Chat"),
+        ("ctrl+f", "search", "Search"),
+        ("ctrl+p", "command_palette", "Command Palette"),
+        ("f1", "help", "Help"),
     ]
-    
+
     def __init__(self, agent: Optional[str] = None, **kwargs):
         self.default_agent = agent
         self.current_session_id: Optional[str] = None
+        self._sidebar_visible = False
         super().__init__(**kwargs)
-    
+
     def compose(self) -> ComposeResult:
-        yield Header()
-        with Horizontal():
-            yield Sidebar(id="sidebar")
+        with Horizontal(id="main-container"):
             yield ChatView(id="chat")
-        yield Footer()
-    
-    def on_mount(self) -> None:
+            yield SessionSidebar(id="sidebar")
+
+    def on_mount(self):
         AgentManager.initialize()
         register_default_tools()
         self.action_new_session()
-        self.update_session_list()
-    
-    def action_new_session(self) -> None:
+        self.action_focus_chat()
+
+    def action_new_session(self):
         agent = self.default_agent or AgentManager.get_default()
         session = SessionStore.create_session(agent=agent)
         self.current_session_id = session.id
@@ -445,65 +747,106 @@ class AICoderApp(App):
         chat_view = self.query_one("#chat", ChatView)
         chat_view.session_id = session.id
         chat_view.load_messages()
-        self.update_session_list()
+        chat_view.update_header()
 
-        # 自动选中新建的 session
-        list_view = self.query_one("#session-list", ListView)
-        list_view.index = len(list_view.children) - 1
+        sidebar = self.query_one("#sidebar", SessionSidebar)
+        sidebar.update_session(session.id)
 
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        """处理 ListView 选中事件，切换右侧聊天内容"""
-        list_view = self.query_one("#session-list", ListView)
-        if list_view.index is None:
-            return
+        self.notify("New session created")
 
+    def action_delete_session(self):
         sessions = SessionStore.list_sessions()
-        if list_view.index >= len(sessions):
+        if len(sessions) <= 1:
+            self.notify("Cannot delete the only session", severity="warning")
             return
 
-        selected_session = sessions[list_view.index]
+        if self.current_session_id:
+            SessionStore.delete_session(self.current_session_id)
+            remaining = SessionStore.list_sessions()
+            if remaining:
+                self.current_session_id = remaining[0].id
+                chat_view = self.query_one("#chat", ChatView)
+                chat_view.session_id = remaining[0].id
+                chat_view.load_messages()
+                chat_view.update_header()
+            self.notify("Session deleted")
 
-        # 切换到选中的 session
-        self.current_session_id = selected_session.id
-
+    def action_export_session(self):
         chat_view = self.query_one("#chat", ChatView)
-        chat_view.session_id = selected_session.id
-        chat_view.load_messages()
-    
-    def update_session_list(self) -> None:
-        list_view = self.query_one("#session-list", ListView)
-        list_view.clear()
-        for session in SessionStore.list_sessions():
-            label = f"{session.title} ({session.agent})"
-            list_view.append(ListItem(Static(label)))
+        chat_view.export_session()
 
-    def action_delete_session(self) -> None:
-        """删除左侧列表中选中的 session"""
-        list_view = self.query_one("#session-list", ListView)
+    def action_toggle_sidebar(self):
+        self._sidebar_visible = not self._sidebar_visible
+        sidebar = self.query_one("#sidebar-panel")
+        if self._sidebar_visible:
+            sidebar.add_class("visible")
+        else:
+            sidebar.remove_class("visible")
 
-        # 检查是否有选中项
-        if list_view.index is None:
-            self.notify("没有选中的会话", severity="warning")
-            return
+    def action_focus_chat(self):
+        input_widget = self.query_one("#message-input", Input)
+        input_widget.focus()
 
-        sessions = SessionStore.list_sessions()
-        if list_view.index >= len(sessions):
-            return
+    def action_search(self):
+        chat_view = self.query_one("#chat", ChatView)
+        messages = SessionStore.get_messages(chat_view.session_id)
+        self.push_screen(SearchScreen(messages))
 
-        selected_session = sessions[list_view.index]
+    def action_command_palette(self):
+        commands = [
+            {
+                "name": "New Session",
+                "description": "Create a new chat session",
+                "key": "ctrl+n",
+                "callback": self.action_new_session,
+            },
+            {
+                "name": "Delete Session",
+                "description": "Delete current session",
+                "key": "ctrl+d",
+                "callback": self.action_delete_session,
+            },
+            {
+                "name": "Export Session",
+                "description": "Export session to markdown",
+                "key": "ctrl+e",
+                "callback": self.action_export_session,
+            },
+            {
+                "name": "Toggle Sidebar",
+                "description": "Show/hide sidebar",
+                "key": "ctrl+b",
+                "callback": self.action_toggle_sidebar,
+            },
+            {
+                "name": "Focus Chat",
+                "description": "Focus chat input",
+                "key": "ctrl+l",
+                "callback": self.action_focus_chat,
+            },
+            {
+                "name": "Search",
+                "description": "Search messages",
+                "key": "ctrl+f",
+                "callback": self.action_search,
+            },
+            {
+                "name": "Help",
+                "description": "Show keyboard shortcuts",
+                "key": "F1",
+                "callback": self.action_help,
+            },
+            {
+                "name": "Quit",
+                "description": "Exit application",
+                "key": "ctrl+q",
+                "callback": self.action_quit_app,
+            },
+        ]
+        self.push_screen(CommandPalette(commands))
 
-        # 不能删除当前活跃的 session
-        if selected_session.id == self.current_session_id:
-            self.notify("不能删除当前会话，请切换到其他会话后再删除", severity="warning")
-            return
+    def action_help(self):
+        self.push_screen(HelpScreen())
 
-        # 删除 session
-        SessionStore.delete_session(selected_session.id)
-        self.update_session_list()
-        self.notify(f"已删除会话: {selected_session.title}", severity="information")
-
-    def on_key(self, event: events.Key) -> None:
-        """处理全局快捷键"""
-        # 检查 ctrl+d 删除会话
-        if event.key == "ctrl_d":
-            self.action_delete_session()
+    def action_quit_app(self):
+        self.exit()
