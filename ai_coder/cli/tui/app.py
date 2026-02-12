@@ -149,6 +149,24 @@ def get_app_css() -> str:
       color: {t.error};
     }}
 
+    ToolCallWidget {{
+      height: auto;
+    }}
+
+    .tool-call {{
+      height: auto;
+      padding-left: 3;
+    }}
+
+    .tool-call.pending {{
+      color: {t.text_muted};
+      text-style: italic;
+    }}
+
+    .tool-call.completed {{
+      color: {t.success};
+    }}
+
     .thinking-block {{
       margin-top: 1;
       padding-left: 2;
@@ -416,6 +434,34 @@ def get_app_css() -> str:
       height: 15;
       background: transparent;
     }}
+
+    #model-select-dialog {{
+      width: 60;
+      background: {t.background_panel};
+      border: solid {t.primary};
+    }}
+
+    #model-search-input {{
+      background: {t.background_element};
+      border: none;
+      border-bottom: solid {t.border};
+      color: {t.text};
+    }}
+
+    #model-list {{
+      height: 15;
+      background: transparent;
+      border: none;
+    }}
+
+    #model-list ListItem {{
+      padding: 0 1;
+      height: 1;
+    }}
+
+    #model-list ListItem:hover {{
+      background: {t.background_element};
+    }}
   """
 
 
@@ -493,14 +539,53 @@ class StreamHandler:
                     self.chat_view.refresh_message(ai_message.id)
 
                 elif event.type == StreamEventType.TOOL_CALL_START:
-                    tool_name = event.data.get("tool", "")
+                    tool_name = event.data.get("name", "")
+                    tool_id = event.data.get("id", "")
                     self.chat_view.notify(f"⚙ {tool_name}")
+
+                    # 检查是否已存在相同 id 的 tool_call，避免重复添加
+                    existing_tool_call = False
+                    for part in ai_message.parts:
+                        if (
+                            part.type == "tool_call"
+                            and part.metadata.get("id") == tool_id
+                        ):
+                            existing_tool_call = True
+                            break
+
+                    if not existing_tool_call:
+                        # 添加 tool_call part 显示 pending 状态
+                        ai_message.parts.append(
+                            MessagePart(
+                                type="tool_call",
+                                content="",
+                                metadata={
+                                    "tool": tool_name,
+                                    "id": tool_id,
+                                    "status": "pending",
+                                },
+                            )
+                        )
+                        self.chat_view.refresh_message(ai_message.id)
 
                 elif event.type == StreamEventType.TOOL_RESULT:
                     tool_name = event.data.get("tool", "")
                     result = event.data.get("result", "")
                     status = event.data.get("status", "success")
+                    tool_id = event.data.get("tool_call_id", "")
 
+                    # 查找对应的 tool_call part 并标记为完成
+                    tool_call_found = False
+                    for part in ai_message.parts:
+                        if (
+                            part.type == "tool_call"
+                            and part.metadata.get("id") == tool_id
+                        ):
+                            part.metadata["status"] = "completed"
+                            tool_call_found = True
+                            break
+
+                    # 添加 tool_result part
                     ai_message.parts.append(
                         MessagePart(
                             type="tool_result",
@@ -637,6 +722,24 @@ class ChatView(Widget):
         if not content:
             return
 
+        # 处理斜杠命令
+        from ai_coder.cli.tui.commands.base import CommandRegistry
+
+        if CommandRegistry.is_command(content):
+            name, args = CommandRegistry.parse(content)
+            command_class = CommandRegistry.get(name)
+
+            if command_class:
+                command = command_class(self.app)
+                import asyncio
+
+                asyncio.create_task(command.execute(args))
+                input_widget.value = ""
+                return
+            else:
+                self.notify(f"未知命令: /{name}", severity="error")
+                return
+
         if content.startswith("@"):
             parts = content.split(maxsplit=1)
             agent_name = parts[0][1:]
@@ -736,6 +839,10 @@ class AICoderApp(App):
     def on_mount(self):
         AgentManager.initialize()
         register_default_tools()
+        # 注册所有斜杠命令
+        from ai_coder.cli.tui.commands import register_all_commands
+
+        register_all_commands()
         self.action_new_session()
         self.action_focus_chat()
 

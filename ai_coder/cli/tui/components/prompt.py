@@ -14,7 +14,10 @@ class PromptInput(Widget):
     def compose(self) -> ComposeResult:
         with Vertical(id="prompt-container"):
             with Vertical(id="prompt-input-area"):
-                yield Input(placeholder="Ask anything...", id="message-input")
+                yield Input(
+                    placeholder="Ask anything... (/models to switch)",
+                    id="message-input",
+                )
                 with Horizontal(id="prompt-info"):
                     yield Static(self.agent_name.capitalize(), id="prompt-agent")
                     yield Static(self.model_name, id="prompt-model")

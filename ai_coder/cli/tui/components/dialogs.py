@@ -6,6 +6,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Static, Input, ListView, ListItem
 
 from ai_coder.core.session import SessionStore, Message, MessageRole
+from ai_coder.config.settings import Config
 
 
 class CommandItem(ListItem):
@@ -139,3 +140,38 @@ class SearchScreen(ModalScreen):
                         "You" if msg.role == MessageRole.USER else (msg.agent or "AI")
                     )
                     list_view.append(ListItem(Static(f"[{sender}] {preview}")))
+
+
+class ModelSelectScreen(ModalScreen[str | None]):
+    BINDINGS = [
+        ("escape", "dismiss", "Close"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        with Container(id="model-select-dialog"):
+            yield Static("选择模型", classes="dialog-title")
+            yield Input(placeholder="搜索模型...", id="model-search-input")
+            yield ListView(id="model-list")
+
+    def on_mount(self):
+        config = Config.get_instance()
+        list_view = self.query_one("#model-list", ListView)
+        for model_name in sorted(config.list_models()):
+            list_view.append(ListItem(Static(model_name)))
+        self.query_one("#model-search-input", Input).focus()
+
+    def on_input_changed(self, event):
+        query = event.value.lower()
+        list_view = self.query_one("#model-list", ListView)
+        list_view.clear()
+        config = Config.get_instance()
+        for model_name in sorted(config.list_models()):
+            if query in model_name.lower():
+                list_view.append(ListItem(Static(model_name)))
+
+    def on_list_view_selected(self, event: ListView.Selected):
+        item = event.item
+        static_widget = item.children[0]
+        if isinstance(static_widget, Static):
+            model_name = str(static_widget.render())
+            self.dismiss(model_name)
