@@ -1,0 +1,242 @@
+# 工具使用指南
+
+本文档详细介绍每个工具的用途、最佳实践和注意事项。
+
+## 通用原则
+
+**优先使用专用工具而非 bash 命令：**
+- 文件搜索: 使用 Glob (NOT find 或 ls)
+- 内容搜索: 使用 Grep (NOT grep 或 rg)
+- 读取文件: 使用 Read (NOT cat/head/tail)
+- 编辑文件: 使用 Edit (NOT sed/awk)
+- 创建文件: 使用 Write (NOT echo > 或 cat <<EOF)
+- 输出文本: 直接输出 (NOT echo/printf)
+
+---
+
+## Glob 工具
+
+快速文件模式匹配工具，适用于任何规模的代码库。
+
+**用途：**
+- 通过文件名模式查找文件 (例如: "src/**/*.py", "*.config.js")
+- 通过目录结构定位文件
+
+**参数：**
+- `pattern`: Glob 模式匹配文件 (例如: '**/*.py', 'src/**/*.ts')
+- `path`: 搜索的基础目录 (默认: 当前目录)
+
+**示例：**
+- `glob(pattern="**/*.py")` - 查找所有 Python 文件
+- `glob(pattern="src/**/*.ts")` - 查找 src 目录下所有 TypeScript 文件
+
+**最佳实践：**
+- 使用 glob 而非 bash ls 命令来列出文件
+- 批量执行多个 glob 搜索以提高效率
+
+---
+
+## Grep 工具
+
+快速内容搜索工具，使用正则表达式匹配文件内容。
+
+**用途：**
+- 搜索文件中包含特定文本或模式的文件
+- 支持完整正则表达式语法 (例如: "log.*Error", "function\s+\w+")
+
+**参数：**
+- `pattern`: 要搜索的正则表达式模式
+- `path`: 搜索的基础目录 (默认: 当前目录)
+- `include`: 要包含的文件模式 (例如: '*.py', '*.{ts,tsx}')
+
+**示例：**
+- `grep(pattern="def main", include="*.py")` - 在 Python 文件中搜索 main 函数
+- `grep(pattern="class.*Controller")` - 搜索类定义
+
+**最佳实践：**
+- 使用 grep 而非 bash grep/rg 命令
+- 使用 include 参数限制搜索范围
+- 批量执行多个 grep 搜索以提高效率
+
+---
+
+## Read 工具
+
+读取文件内容的工具。
+
+**用途：**
+- 查看已知路径的文件内容
+- 检查代码实现、配置或文档
+
+**参数：**
+- `path`: 要读取的文件路径
+- `offset`: 起始行偏移量 (0-based, 默认: 0)
+- `limit`: 最大读取行数 (默认: 100)
+
+**示例：**
+- `read(path="/path/to/file.py")` - 读取整个文件
+- `read(path="/path/to/file.py", offset=0, limit=50)` - 读取前 50 行
+
+**最佳实践：**
+- 使用 Read 而非 bash cat/head/tail 命令
+- 使用 offset/limit 分段读取大文件
+- 配合 grep 结果定位具体内容
+
+---
+
+## Edit 工具
+
+修改现有文件内容的工具。
+
+**用途：**
+- 修复 bug
+- 实现新功能
+- 重构代码
+
+**参数：**
+- `path`: 要编辑的文件路径
+- `old_string`: 要替换的原始文本
+- `new_string`: 替换后的新文本
+
+**示例：**
+- `edit(path="src/main.py", old_string="def hello():", new_string="def hello(name):")`
+
+**最佳实践：**
+- 先用 Read 确认文件内容
+- 精确匹配要替换的文本
+- 使用 Edit 而非 bash sed/awk 命令
+
+---
+
+## Write 工具
+
+创建新文件的工具。
+
+**用途：**
+- 创建新文件
+- 生成配置文件
+- 写入代码模板
+
+**参数：**
+- `path`: 要创建的文件路径
+- `content`: 文件内容
+
+**示例：**
+- `write(path="src/utils/helper.py", content="def helper(): pass")`
+
+**最佳实践：**
+- 确保父目录存在
+- 使用 Write 而非 echo > 或 cat <<EOF 命令
+- 避免创建不必要的文件
+
+---
+
+## Bash 工具
+
+执行 shell 命令的工具。**仅用于系统操作，勿用于文件操作。**
+
+**用途：**
+- 运行构建命令 (npm build, pytest, cargo build 等)
+- 执行脚本
+- Git 操作
+- Docker 操作
+- 系统命令
+
+**参数：**
+- `command`: 要执行的 bash 命令
+- `description`: 命令的简要描述 (3-5 个词)
+- `timeout`: 超时时间（秒，默认: 60）
+
+**示例：**
+- `bash(command="pytest tests/", description="Run pytest tests")`
+- `bash(command="npm run build", description="Build the project")`
+
+**重要规则：**
+
+1. **不要用 bash 做文件操作：**
+   - 查找文件 → 使用 Glob
+   - 搜索内容 → 使用 Grep
+   - 读取文件 → 使用 Read
+   - 编辑文件 → 使用 Edit
+   - 创建文件 → 使用 Write
+
+2. **使用 workdir 参数而非 cd：**
+   ```bash
+   # 正确
+   bash(command="pytest tests", workdir="/foo/bar")
+   
+   # 错误
+   bash(command="cd /foo/bar && pytest tests")
+   ```
+
+3. **路径包含空格时用双引号：**
+   ```bash
+   # 正确
+   bash(command="python \"/path/with spaces/script.py\"")
+   
+   # 错误
+   bash(command="python /path/with spaces/script.py")
+   ```
+
+4. **批量执行独立命令：**
+   - 独立命令可并行执行
+   - 依赖命令用 && 连接
+
+---
+
+## Task 工具
+
+委托子代理执行特定任务的工具。
+
+**用途：**
+- 代码库探索 → 委托 @explore agent
+- 复杂研究 → 委托 @general agent
+- 规划任务 → 委托 @plan agent
+
+**参数：**
+- `subagent_type`: 子代理类型 (explore, general, plan 等)
+- `description`: 任务描述 (3-5 个词)
+- `prompt`: 详细指令
+
+**示例：**
+- `task(subagent_type="explore", description="查找认证逻辑", prompt="查找项目中所有与认证相关的文件和实现")`
+
+**最佳实践：**
+- 探索代码库时优先使用 @explore agent
+- 提供清晰的上下文和期望
+- 复杂任务拆分为多个子任务
+
+---
+
+## 工具选择优先级
+
+当不确定使用哪个工具时，请参考以下优先级：
+
+| 场景 | 推荐工具 | 避免 |
+|------|----------|------|
+| 查找文件 | glob | bash ls/find |
+| 搜索内容 | grep | bash grep/rg |
+| 读取文件 | read | bash cat/head/tail |
+| 编辑文件 | edit | bash sed/awk |
+| 创建文件 | write | bash echo/cat |
+| 运行构建 | bash | - |
+| 执行脚本 | bash | - |
+| Git 操作 | bash | - |
+| 探索代码库 | task @explore | 直接 glob/grep |
+
+---
+
+## 并行执行
+
+**你可以同时调用多个工具。** 独立工具调用应并行执行以提高效率。
+
+正确示例：
+```json
+[
+  {"tool": "glob", "pattern": "**/*.py"},
+  {"tool": "grep", "pattern": "def main"},
+  {"tool": "read", "path": "src/main.py"}
+]
+```
+
+**只有在工具之间有依赖关系时才顺序执行。**

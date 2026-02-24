@@ -7,14 +7,32 @@ from ai_coder.permission.rules import PermissionRule, PermissionEvaluator, Permi
 from ai_coder.config.settings import Config
 
 
+def load_tools_guide() -> str:
+    """Load tools guide from file."""
+    prompt_dir = os.path.join(os.path.dirname(__file__), "prompts")
+    tools_file = os.path.join(prompt_dir, "tools.txt")
+    
+    if os.path.exists(tools_file):
+        with open(tools_file, 'r', encoding='utf-8') as f:
+            return f.read().strip()
+    return ""
+
+
 def load_prompt(agent_name: str) -> str:
     """Load agent prompt from file. Falls back to default if file not found."""
     prompt_dir = os.path.join(os.path.dirname(__file__), "prompts")
     prompt_file = os.path.join(prompt_dir, f"{agent_name}.txt")
-
+    
+    # Load tools guide
+    tools_guide = load_tools_guide()
+    
     if os.path.exists(prompt_file):
         with open(prompt_file, 'r', encoding='utf-8') as f:
-            return f.read().strip()
+            prompt = f.read().strip()
+            # Append tools guide to prompt
+            if tools_guide:
+                prompt = f"{prompt}\n\n{tools_guide}"
+            return prompt
 
     # Fallback prompts if files don't exist
     fallbacks = {
@@ -23,7 +41,11 @@ def load_prompt(agent_name: str) -> str:
         "general": "You are a helpful AI assistant. Help users with various tasks.",
         "plan": "You are a planning expert. Help users create structured implementation plans.",
     }
-    return fallbacks.get(agent_name, "You are a helpful AI assistant.")
+    base_prompt = fallbacks.get(agent_name, "You are a helpful AI assistant.")
+    # Append tools guide to fallback prompt
+    if tools_guide:
+        base_prompt = f"{base_prompt}\n\n{tools_guide}"
+    return base_prompt
 
 
 class AgentMode(str, Enum):
