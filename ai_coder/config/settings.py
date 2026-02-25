@@ -50,6 +50,12 @@ class Config:
             temperature=0.7,
             max_tokens=4096
         ),
+        "openrouter/glm-4.5-air:free": ModelConfig(
+            provider="openrouter",
+            model_id="z-ai/glm-4.5-air:free",
+            temperature=0.7,
+            max_tokens=4096
+        ),
         # 原生提供商（可选）
         "openai/gpt-4o": ModelConfig(
             provider="openai",
