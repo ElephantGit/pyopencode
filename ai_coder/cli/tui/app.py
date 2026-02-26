@@ -508,7 +508,6 @@ class StreamHandler:
                 agent=agent_name,
                 parts=[MessagePart(type="text", content="")],
             )
-            SessionStore.add_message(self.chat_view.session_id, ai_message)
             self.chat_view.add_message(ai_message)
             self._current_message_id = ai_message.id
 
@@ -603,6 +602,7 @@ class StreamHandler:
 
             if ai_message:
                 self.chat_view.refresh_message(ai_message.id)
+                SessionStore.add_message(self.chat_view.session_id, ai_message)
 
         except Exception as e:
             self.chat_view.notify(f"Error: {str(e)}", severity="error")
@@ -690,7 +690,7 @@ class ChatView(Widget):
 
         scroll = self.query_one("#messages-scroll", ScrollableContainer)
         scroll.scroll_end(animate=True)
-
+    
     def refresh_message(self, message_id: str):
         if message_id not in self._message_cache:
             return
